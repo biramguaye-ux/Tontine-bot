@@ -4,6 +4,7 @@ from telegram import Update
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 import pytesseract
+from montant import extraire_montant
 from PIL import Image
 tontines = {}
 
@@ -61,30 +62,6 @@ async def creer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except:
         await update.message.reply_text("Utilise : /creer Famille 5000 5")
 
-DEVISE = r"\s?(?:FCFA|F\s?CFA|CFA|XOF|F)\b"
-MOTIFS_MONTANT = (
-    # 158.415F, 1.000.000 F, 12.500,00F : groupes de 3 chiffres séparés par . ou ,
-    r"(?<![\d.,])(\d{1,3}(?:[.,]\d{3})+(?:,\d{1,2})?)" + DEVISE,
-    # 10 000 FCFA : groupes séparés par un espace, jamais collés à un chiffre qui précède
-    r"(?<!\d)(?<!\d[ \u202f\u00a0])(\d{1,3}(?:[ \u202f\u00a0]\d{3})+)" + DEVISE,
-    # 5000 F : nombre simple
-    r"(?<![\d.,])(\d+)" + DEVISE,
-)
-
-def extraire_montant(text):
-    """Seulement les nombres suivis de F / FCFA / CFA / XOF. Prend le plus grand, None s'il n'y en a aucun."""
-    montants = []
-    for motif in MOTIFS_MONTANT:
-        for m in re.finditer(motif, text, re.IGNORECASE):
-            brut = m.group(1)
-            if re.fullmatch(r"(?:0[0-9]|7[05-8])\d{7,}", brut):
-                continue  # numéro de téléphone
-            brut = re.sub(r",\d{1,2}$", "", brut) if re.search(r"\.\d{3},\d{1,2}$", brut) else brut
-            val = int(re.sub(r"\D", "", brut))
-            if val > 0:
-                montants.append(val)
-    return max(montants) if montants else None
-
 def lire_montant(image_bytes):
     img = Image.open(io.BytesIO(image_bytes)).convert("L")
     if img.width < 1000:
@@ -101,8 +78,7 @@ def derniere_preuve(membre, seulement_en_attente=True):
             return p
     return None
 
-MSG_PAS_DE_MONTANT = ("❌ Je ne vois pas de montant sur cette capture. Il n'y a pas le montant demandé. "
-                      "Renvoie une capture Wave / Orange Money claire où on voit le montant.")
+MSG_PAS_DE_MONTANT = "❌ Je ne vois pas de montant sur cette capture. Il n'y a pas le montant demandé."
 
 def toujours_repondre(f):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
