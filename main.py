@@ -333,6 +333,7 @@ async def mode_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if choix not in ("on", "off"):
         await update.message.reply_text("Utilise : /mode_test on, /mode_test off ou /mode_test status")
         return
+    print("mode_test %s demandé par user_id=%s, is_admin=%s, ADMIN_ID vu par le bot = %r" % (choix, update.effective_user.id if update.effective_user else None, est_admin(update), _admin_id()))
     if not est_admin(update):
         await update.message.reply_text("❌ Seul l'admin peut activer le mode test.")
         return
