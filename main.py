@@ -17,6 +17,16 @@ for _t in tontines.values():
     cycle.normaliser(_t)
 print("Données :", CHEMIN, "-", len(tontines), "tontine(s) chargée(s)")
 
+def est_admin(update):
+    """Seul l'ID Telegram donné dans la variable ADMIN_ID est admin. Sans ADMIN_ID : personne (fermé par défaut)."""
+    admin = (os.getenv("ADMIN_ID") or "").strip()
+    return bool(admin) and admin.isdigit() and update.effective_user is not None and update.effective_user.id == int(admin)
+
+MSG_MODE_TEST_ACTIF = "⚠️ MODE TEST ACTIF - Preuve non vérifiée - Activé par Admin"
+
+def bandeau_test():
+    return "\n" + MSG_MODE_TEST_ACTIF if ETAT["mode_test"] else ""
+
 def save():
     storage.sauver(CHEMIN, ETAT)
 
@@ -165,26 +175,54 @@ def avertissement_montant(nom, montant):
         return f"\n⚠️ Attention : la cotisation de {nom} est de {attendu} FCFA, ce montant est différent."
     return ""
 
-@toujours_repondre
-async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if len(context.args) < 2:
-        await update.message.reply_text("Utilise : /valider NomTontine NomMembre Montant")
-        return
+async def enregistrer_paiement(update, nom, t, membre, montant, preuve, manuel=False):
+    """Marque le membre payé pour le tour. preuve=None : validation sans capture (admin, mode test ou manuelle)."""
+    test = ETAT["mode_test"]
+    if preuve:
+        preuve["valide"] = True
+        preuve["tontine"] = nom
+        preuve["membre"] = membre
+        if test:
+            preuve["test"] = True
+    else:
+        preuves.append({"membre": membre, "user_id": None, "montant": montant, "valide": True,
+                        "tontine": nom, "manuel": manuel, "test": test})
+    t["paiements_tour"][membre] = montant
+    t["attente"].pop(membre, None)
+    cot = t.setdefault("cotisations", {})
+    cot[membre] = cot.get(membre, 0) + montant
+    save()
+    suffixe = ""
+    if not preuve:
+        suffixe = "\n🔧 Validation manuelle par l'admin, sans capture." if manuel else "\n🧪 Validé sans capture."
+    await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}" + avertissement_montant(nom, montant) + suffixe + bandeau_test())
+
+def lire_validation(update, context, manuel):
+    """Renvoie (nom, tontine, membre, montant) ou (None, message d'erreur)."""
+    if len(context.args) < 2 or (manuel and len(context.args) < 3):
+        return None, ("Utilise : /valider_manuel NomTontine NomMembre Montant" if manuel else "Utilise : /valider NomTontine NomMembre Montant")
     nom = context.args[0].lower()
     if nom not in tontines:
-        await update.message.reply_text(f"Tontine introuvable. Tontines existantes : {noms_tontines()}. Crée-la avec /creer [nom] [montant]")
-        return
+        return None, f"Tontine introuvable. Tontines existantes : {noms_tontines()}. Crée-la avec /creer [nom] [montant]"
     t = cycle.normaliser(tontines[nom])
     membre = cycle.trouver_membre(t, context.args[1])
     if not membre:
-        await update.message.reply_text(f"{context.args[1]} n'est pas membre de {nom}. Ordre : {', '.join(t['membres']) or 'aucun membre'}")
-        return
+        return None, f"{context.args[1]} n'est pas membre de {nom}. Ordre : {', '.join(t['membres']) or 'aucun membre'}"
     if membre in t["paiements_tour"]:
-        await update.message.reply_text(f"{membre} a déjà payé pour le tour {t['tour']}.")
+        return None, f"{membre} a déjà payé pour le tour {t['tour']}."
+    return (nom, t, membre), None
+
+@toujours_repondre
+async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    res, erreur = lire_validation(update, context, False)
+    if erreur:
+        await update.message.reply_text(erreur)
         return
-    mode_test = ETAT["mode_test"]
+    nom, t, membre = res
+    # sans capture : seulement l'admin, et seulement en mode test
+    sans_capture = ETAT["mode_test"] and est_admin(update)
     preuve = derniere_preuve(membre, t["attente"].get(membre, {}).get("user_id"))
-    if not preuve and not mode_test:
+    if not preuve and not sans_capture:
         await update.message.reply_text(f"Aucune preuve en attente pour {membre}. Il doit d'abord envoyer sa capture en photo.")
         return
     if len(context.args) < 3:
@@ -199,19 +237,27 @@ async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if preuve and montant != preuve["montant"]:
         await update.message.reply_text(f"❌ Montant différent de celui détecté sur la capture ({preuve['montant']} FCFA). Validation refusée.")
         return
-    if preuve:
-        preuve["valide"] = True
-        preuve["tontine"] = nom
-        preuve["membre"] = membre
-    else:  # mode test : validation sans capture
-        preuves.append({"membre": membre, "user_id": None, "montant": montant, "valide": True, "tontine": nom, "test": True})
-    t["paiements_tour"][membre] = montant
-    t["attente"].pop(membre, None)
-    cot = t.setdefault("cotisations", {})
-    cot[membre] = cot.get(membre, 0) + montant
-    save()
-    suffixe = "\n🧪 Mode test : validé sans capture." if not preuve else ""
-    await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}" + avertissement_montant(nom, montant) + suffixe)
+    await enregistrer_paiement(update, nom, t, membre, montant, preuve)
+
+@toujours_repondre
+async def valider_manuel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not est_admin(update):
+        await update.message.reply_text("❌ Seul l'admin peut valider manuellement.")
+        return
+    res, erreur = lire_validation(update, context, True)
+    if erreur:
+        await update.message.reply_text(erreur)
+        return
+    nom, t, membre = res
+    try:
+        montant = int(context.args[2])
+    except ValueError:
+        await update.message.reply_text("Le montant doit être un nombre. Ex : /valider_manuel famille Aminata 5000")
+        return
+    if montant <= 0:
+        await update.message.reply_text("Le montant doit être positif.")
+        return
+    await enregistrer_paiement(update, nom, t, membre, montant, None, manuel=True)
 
 @toujours_repondre
 async def liste_preuves(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -227,23 +273,49 @@ async def liste_preuves(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not valides:
         texte += "- aucune"
     for p in valides:
-        texte += f"- {p['membre']} : {p['montant']} FCFA" + (" (test)" if p.get("test") else "") + "\n"
+        marque = " - TEST - ne compte pas pour vrai" if p.get("test") else (" (manuel, admin)" if p.get("manuel") else "")
+        texte += f"- {p['membre']} : {p['montant']} FCFA{marque}\n"
     await update.message.reply_text(texte.rstrip())
+
+def annuler_paiements_test():
+    """À la sortie du mode test : retire du tour en cours les paiements validés en mode test. Renvoie leur nombre."""
+    n = 0
+    for p in preuves:
+        if not (p.get("test") and p["valide"] and p["tontine"] in tontines) or p.get("annule"):
+            continue
+        t = cycle.normaliser(tontines[p["tontine"]])
+        if t["paiements_tour"].get(p["membre"]) == p["montant"]:
+            del t["paiements_tour"][p["membre"]]
+            if t.get("cotisations", {}).get(p["membre"], 0) >= p["montant"]:
+                t["cotisations"][p["membre"]] -= p["montant"]
+            n += 1
+        p["annule"] = True
+    return n
 
 @toujours_repondre
 async def mode_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    choix = context.args[0].lower() if context.args else ""
+    choix = context.args[0].lower() if context.args else "status"
+    if choix == "status":
+        if ETAT["mode_test"]:
+            await update.message.reply_text("🧪 Mode TEST actif : les validations sans capture de l'admin ne comptent pas pour vrai.\n" + MSG_MODE_TEST_ACTIF)
+        else:
+            await update.message.reply_text("✅ Mode RÉEL : capture obligatoire pour valider, tirage seulement quand tout le monde a payé.")
+        return
+    if choix not in ("on", "off"):
+        await update.message.reply_text("Utilise : /mode_test on, /mode_test off ou /mode_test status")
+        return
+    if not est_admin(update):
+        await update.message.reply_text("❌ Seul l'admin peut activer le mode test.")
+        return
     if choix == "on":
         ETAT["mode_test"] = True
         save()
-        await update.message.reply_text("🧪 Mode test activé : /valider accepte un paiement sans capture et /tirage avance même si des membres n'ont pas payé. /mode_test off pour revenir au mode réel.")
-    elif choix == "off":
-        ETAT["mode_test"] = False
-        save()
-        await update.message.reply_text("✅ Mode réel remis : capture obligatoire et tirage seulement quand tout le monde a payé.")
+        await update.message.reply_text("🧪 Mode test activé pour tout le monde : l'admin peut valider sans capture et /tirage avance même si des membres n'ont pas payé. Ces preuves sont marquées TEST. /mode_test off pour revenir au mode réel.\n" + MSG_MODE_TEST_ACTIF)
     else:
-        etat = "activé 🧪" if ETAT["mode_test"] else "désactivé (mode réel)"
-        await update.message.reply_text(f"Mode test {etat}. Utilise /mode_test on ou /mode_test off")
+        ETAT["mode_test"] = False
+        retires = annuler_paiements_test()
+        save()
+        await update.message.reply_text(f"✅ Mode réel remis pour tout le monde. Les preuves de test sont marquées « TEST - ne compte pas pour vrai » ; {retires} paiement(s) de test retiré(s) du tour en cours.")
 
 @toujours_repondre
 async def rejoindre(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -339,6 +411,9 @@ async def tour(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Test tour OK")
 @toujours_repondre
 async def tirage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not est_admin(update):
+        await update.message.reply_text("❌ Seul l'admin peut lancer le tirage.")
+        return
     if not context.args:
         await update.message.reply_text("Utilise : /tirage NomTontine")
         return
@@ -356,10 +431,13 @@ async def tirage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif r["statut"] == "impayes":
         await update.message.reply_text(f"⚠️ Tirage impossible pour le tour {t['tour']} : n'ont pas payé : {', '.join(r['impayes'])}.")
     else:
+        if ETAT["mode_test"]:
+            t["historique"][-1]["test"] = True
         save()
         texte = f"Tour {r['tour']} : C'est {r['beneficiaire']} qui reçoit {r['montant']} FCFA"
         if r["impayes"]:
             texte += f"\n⚠️ 🧪 Mode test : n'avaient pas payé : {', '.join(r['impayes'])}."
+        texte += bandeau_test()
         await update.message.reply_text(texte)
 if __name__ == "__main__":
     app = ApplicationBuilder().token(TOKEN).build()
@@ -374,6 +452,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("valider", valider))
     app.add_handler(CommandHandler("preuves", liste_preuves))
     app.add_handler(CommandHandler("mode_test", mode_test))
+    app.add_handler(CommandHandler("valider_manuel", valider_manuel))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guide))
     async def erreur(update, context):
