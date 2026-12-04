@@ -61,22 +61,29 @@ async def creer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except:
         await update.message.reply_text("Utilise : /creer Famille 5000 5")
 
-NOMBRE = r"(\d{1,3}(?:[ .,\u202f\u00a0]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
-DEVISE = r"(?:FCFA|F\s?CFA|CFA|XOF|F\b)"
-
-def _en_entier(txt):
-    txt = re.sub(r"[.,]\d{1,2}$", "", txt.strip())
-    chiffres = re.sub(r"\D", "", txt)
-    return int(chiffres) if chiffres else 0
+DEVISE = r"\s?(?:FCFA|F\s?CFA|CFA|XOF|F)\b"
+MOTIFS_MONTANT = (
+    # 158.415F, 1.000.000 F, 12.500,00F : groupes de 3 chiffres séparés par . ou ,
+    r"(?<![\d.,])(\d{1,3}(?:[.,]\d{3})+(?:,\d{1,2})?)" + DEVISE,
+    # 10 000 FCFA : groupes séparés par un espace, jamais collés à un chiffre qui précède
+    r"(?<!\d)(?<!\d[ \u202f\u00a0])(\d{1,3}(?:[ \u202f\u00a0]\d{3})+)" + DEVISE,
+    # 5000 F : nombre simple
+    r"(?<![\d.,])(\d+)" + DEVISE,
+)
 
 def extraire_montant(text):
-    """Montant strict : un nombre collé à une devise (FCFA, CFA, F) ou après le mot 'montant'. None sinon."""
-    for motif in (NOMBRE + r"\s*" + DEVISE, r"montant\s*(?:de|:)?\s*" + NOMBRE):
+    """Seulement les nombres suivis de F / FCFA / CFA / XOF. Prend le plus grand, None s'il n'y en a aucun."""
+    montants = []
+    for motif in MOTIFS_MONTANT:
         for m in re.finditer(motif, text, re.IGNORECASE):
-            val = _en_entier(m.group(1))
+            brut = m.group(1)
+            if re.fullmatch(r"(?:0[0-9]|7[05-8])\d{7,}", brut):
+                continue  # numéro de téléphone
+            brut = re.sub(r",\d{1,2}$", "", brut) if re.search(r"\.\d{3},\d{1,2}$", brut) else brut
+            val = int(re.sub(r"\D", "", brut))
             if val > 0:
-                return val
-    return None
+                montants.append(val)
+    return max(montants) if montants else None
 
 def lire_montant(image_bytes):
     img = Image.open(io.BytesIO(image_bytes)).convert("L")
