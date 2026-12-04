@@ -1,4 +1,4 @@
-import os, re, io, threading, random
+import os, re, io, threading, random, asyncio
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update
 from telegram import Update
@@ -61,18 +61,30 @@ async def creer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except:
         await update.message.reply_text("Utilise : /creer Famille 5000 5")
 
-def lire_preuve(image_bytes):
-    img = Image.open(io.BytesIO(image_bytes))
-    img = img.resize((img.width*2, img.height*2))
-    text = pytesseract.image_to_string(img, lang="fra+eng")
+NOMBRE = r"(\d{1,3}(?:[ .,\u202f\u00a0]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
+DEVISE = r"(?:FCFA|F\s?CFA|CFA|XOF|F\b)"
+
+def _en_entier(txt):
+    txt = re.sub(r"[.,]\d{1,2}$", "", txt.strip())
+    chiffres = re.sub(r"\D", "", txt)
+    return int(chiffres) if chiffres else 0
+
+def extraire_montant(text):
+    """Montant strict : un nombre collé à une devise (FCFA, CFA, F) ou après le mot 'montant'. None sinon."""
+    for motif in (NOMBRE + r"\s*" + DEVISE, r"montant\s*(?:de|:)?\s*" + NOMBRE):
+        for m in re.finditer(motif, text, re.IGNORECASE):
+            val = _en_entier(m.group(1))
+            if val > 0:
+                return val
+    return None
+
+def lire_montant(image_bytes):
+    img = Image.open(io.BytesIO(image_bytes)).convert("L")
+    if img.width < 1000:
+        img = img.resize((img.width * 2, img.height * 2))
+    text = pytesseract.image_to_string(img, lang="eng", timeout=5)
     print("TEXTE LU:", text)
-    m = re.search(r'(\d[\d\s\.,]{2,})\s*(FCFA|F CFA|CFA)', text, re.IGNORECASE)
-    montant = m.group(1).replace(" ", "").replace(".", "") if m else "Non trouvé"
-    n = re.search(r'(77|78|76|70|75|33)[\s\-]?(\d{3})[\s\-]?(\d{2})[\s\-]?(\d{2})', text)
-    numero = n.group(0) if n else "Non trouvé"
-    nom_m = re.search(r'([A-Z]{3,}\s+[A-Z]{3,})', text)
-    nom = nom_m.group(1) if nom_m else "Non trouvé"
-    return montant, nom, numero
+    return extraire_montant(text)
 
 preuves = []  # {"membre", "montant", "valide", "tontine"}
 
@@ -82,23 +94,42 @@ def derniere_preuve(membre, seulement_en_attente=True):
             return p
     return None
 
+MSG_PAS_DE_MONTANT = ("❌ Je ne vois pas de montant sur cette capture. Il n'y a pas le montant demandé. "
+                      "Renvoie une capture Wave / Orange Money claire où on voit le montant.")
+
+def toujours_repondre(f):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        try:
+            await f(update, context)
+        except Exception as e:
+            print("Erreur dans", f.__name__, ":", repr(e))
+            try:
+                await update.message.reply_text("⚠️ Une erreur est survenue, réessaie.")
+            except Exception:
+                pass
+    return wrapper
+
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user.first_name or "membre"
     montant = None
     try:
         photo = await update.message.photo[-1].get_file()
-        data = await photo.download_as_bytearray()
-        lu = lire_preuve(bytes(data))[0]
-        if lu.isdigit():
-            montant = int(lu)
+        data = await asyncio.wait_for(photo.download_as_bytearray(), timeout=10)
+        montant = await asyncio.wait_for(asyncio.to_thread(lire_montant, bytes(data)), timeout=8)
     except Exception as e:
-        print("Lecture de la preuve impossible:", e)
+        print("Lecture de la preuve impossible:", repr(e))
+    if not montant:
+        await update.message.reply_text(MSG_PAS_DE_MONTANT)
+        return
     preuves.append({"membre": user, "montant": montant, "valide": False, "tontine": None})
-    await update.message.reply_text(f"🧾 Preuve reçue de {user}. Tape /valider [nom_tontine] [nom_membre] pour valider.")
+    await update.message.reply_text(
+        f"🧾 Preuve reçue de {user} : Montant détecté {montant} FCFA. "
+        f"Tape /valider [nom_tontine] [nom_membre] {montant} pour confirmer.")
 
+@toujours_repondre
 async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 2:
-        await update.message.reply_text("Utilise : /valider NomTontine NomMembre [Montant]")
+        await update.message.reply_text("Utilise : /valider NomTontine NomMembre Montant")
         return
     nom = context.args[0].lower()
     if nom not in tontines:
@@ -114,17 +145,16 @@ async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not preuve:
         await update.message.reply_text(f"Aucune preuve en attente pour {membre}. Il doit d'abord envoyer sa capture en photo.")
         return
-    montant = None
-    if len(context.args) >= 3:
-        try:
-            montant = int(context.args[2])
-        except ValueError:
-            await update.message.reply_text("Le montant doit être un nombre. Ex : /valider famille Aminata 5000")
-            return
-    else:
-        montant = preuve["montant"]
-    if not montant or montant <= 0:
-        await update.message.reply_text("Montant non lu sur la capture. Utilise : /valider NomTontine NomMembre Montant")
+    if len(context.args) < 3:
+        await update.message.reply_text(f"Précise le montant détecté : /valider {nom} {membre} {preuve['montant']}")
+        return
+    try:
+        montant = int(context.args[2])
+    except ValueError:
+        await update.message.reply_text("Le montant doit être un nombre. Ex : /valider famille Aminata 5000")
+        return
+    if montant != preuve["montant"]:
+        await update.message.reply_text(f"❌ Montant différent de celui détecté sur la capture ({preuve['montant']} FCFA). Validation refusée.")
         return
     preuve["valide"] = True
     preuve["tontine"] = nom
@@ -132,6 +162,7 @@ async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cot[membre] = cot.get(membre, 0) + montant
     await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}")
 
+@toujours_repondre
 async def liste_preuves(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Utilise : /preuves NomTontine")
@@ -197,6 +228,9 @@ async def cotiser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except:
         await update.message.reply_text("Le montant doit être un nombre. Ex : /cotiser Aminata 5000")
         return
+    if montant != preuve["montant"]:
+        await update.message.reply_text(f"❌ Montant différent de celui détecté sur la capture ({preuve['montant']} FCFA).")
+        return
     if "cotisations" not in tontines[nom]:
         tontines[nom]["cotisations"] = {}
     total = tontines[nom]["cotisations"].get(user, 0) + montant
@@ -258,4 +292,12 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("preuves", liste_preuves))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guide))
+    async def erreur(update, context):
+        print("Erreur non gérée:", repr(context.error))
+        if isinstance(update, Update) and update.effective_message:
+            try:
+                await update.effective_message.reply_text("⚠️ Une erreur est survenue, réessaie.")
+            except Exception:
+                pass
+    app.add_error_handler(erreur)
     app.run_polling()
