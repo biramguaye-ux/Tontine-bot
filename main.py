@@ -67,6 +67,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👉 Envoie-moi une *capture d'écran* Wave / Orange Money pour cotiser",
         parse_mode="Markdown")
 
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Commandes de la tontine :\n"
+        "/start - accueil\n"
+        "/help - cette liste\n"
+        "/creer - créer une tontine\n"
+        "/rejoindre - rejoindre une tontine\n"
+        "/liste - voir les tontines\n"
+        "/cotiser - cotiser\n"
+        "/solde - voir le solde\n"
+        "/tour - tour en cours\n"
+        "/tirage - tirage (admin)\n"
+        "/valider - valider une preuve\n"
+        "/preuves - liste des preuves\n"
+        "/valider_manuel - validation manuelle (admin)\n"
+        "/mode_test on|off - mode test (admin) ; sans argument : mode actuel (RÉEL / TEST)\n"
+        "/myid - voir ton ID et si tu es admin")
+
 async def guide(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     if text == "1":
@@ -464,9 +482,11 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("preuves", liste_preuves))
     app.add_handler(CommandHandler("mode_test", mode_test))
     app.add_handler(CommandHandler("myid", myid))
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("valider_manuel", valider_manuel))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guide))
+    print("Handlers : start, help, mode_test, myid enregistrés")
     async def erreur(update, context):
         print("Erreur non gérée:", repr(context.error))
         if isinstance(update, Update) and update.effective_message:
