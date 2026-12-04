@@ -7,10 +7,14 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, fil
 import pytesseract
 from montant import extraire_montant, extraire_dates
 import storage
+import cycle
 from PIL import Image
 CHEMIN = storage.chemin_fichier()
 ETAT = storage.charger(CHEMIN)
+ETAT.setdefault("mode_test", False)
 tontines = ETAT["tontines"]
+for _t in tontines.values():
+    cycle.normaliser(_t)
 print("Données :", CHEMIN, "-", len(tontines), "tontine(s) chargée(s)")
 
 def save():
@@ -75,7 +79,7 @@ async def creer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if nom in tontines:
             await update.message.reply_text(f"La tontine {nom} existe déjà.")
             return
-        tontines[nom] = {"membres": [], "montant": montant}
+        tontines[nom] = cycle.normaliser({"membres": [], "montant": montant})
         texte = f"✅ Tontine *{nom}* créée !\nPar personne : {montant} FCFA"
         if nb:
             texte += f"\nTu reçois par tour : {montant * nb} FCFA"
@@ -97,9 +101,12 @@ def aujourdhui():
 
 preuves = ETAT["preuves"]  # {"membre", "montant", "valide", "tontine"}
 
-def derniere_preuve(membre, seulement_en_attente=True):
+def derniere_preuve(membre, user_id=None):
+    """Dernière preuve non validée envoyée par ce membre (par son nom Telegram) ou par le compte qui a déclaré sa cotisation."""
     for p in reversed(preuves):
-        if p["membre"].lower() == membre.lower() and not p["valide"]:
+        if p["valide"]:
+            continue
+        if (user_id is not None and p.get("user_id") == user_id) or p["membre"].lower() == membre.lower():
             return p
     return None
 
@@ -146,7 +153,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(MSG_TROP_ANCIENNE)
         return
     ETAT["hashes"].extend(empreintes)
-    preuves.append({"membre": user, "montant": montant, "valide": False, "tontine": None})
+    preuves.append({"membre": user, "user_id": update.effective_user.id, "montant": montant, "valide": False, "tontine": None})
     save()
     await update.message.reply_text(
         f"🧾 Preuve reçue de {user} : Montant détecté {montant} FCFA. "
@@ -167,33 +174,44 @@ async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if nom not in tontines:
         await update.message.reply_text(f"Tontine introuvable. Tontines existantes : {noms_tontines()}. Crée-la avec /creer [nom] [montant]")
         return
-    membre = context.args[1]
-    membres = {m.lower(): m for m in tontines[nom]["membres"]}
-    if membre.lower() not in membres:
-        await update.message.reply_text(f"{membre} n'est pas membre de {nom}.")
+    t = cycle.normaliser(tontines[nom])
+    membre = cycle.trouver_membre(t, context.args[1])
+    if not membre:
+        await update.message.reply_text(f"{context.args[1]} n'est pas membre de {nom}. Ordre : {', '.join(t['membres']) or 'aucun membre'}")
         return
-    membre = membres[membre.lower()]
-    preuve = derniere_preuve(membre)
-    if not preuve:
+    if membre in t["paiements_tour"]:
+        await update.message.reply_text(f"{membre} a déjà payé pour le tour {t['tour']}.")
+        return
+    mode_test = ETAT["mode_test"]
+    preuve = derniere_preuve(membre, t["attente"].get(membre, {}).get("user_id"))
+    if not preuve and not mode_test:
         await update.message.reply_text(f"Aucune preuve en attente pour {membre}. Il doit d'abord envoyer sa capture en photo.")
         return
     if len(context.args) < 3:
-        await update.message.reply_text(f"Précise le montant détecté : /valider {nom} {membre} {preuve['montant']}")
+        indice = preuve["montant"] if preuve else t.get("montant", "")
+        await update.message.reply_text(f"Précise le montant détecté : /valider {nom} {membre} {indice}")
         return
     try:
         montant = int(context.args[2])
     except ValueError:
         await update.message.reply_text("Le montant doit être un nombre. Ex : /valider famille Aminata 5000")
         return
-    if montant != preuve["montant"]:
+    if preuve and montant != preuve["montant"]:
         await update.message.reply_text(f"❌ Montant différent de celui détecté sur la capture ({preuve['montant']} FCFA). Validation refusée.")
         return
-    preuve["valide"] = True
-    preuve["tontine"] = nom
-    cot = tontines[nom].setdefault("cotisations", {})
+    if preuve:
+        preuve["valide"] = True
+        preuve["tontine"] = nom
+        preuve["membre"] = membre
+    else:  # mode test : validation sans capture
+        preuves.append({"membre": membre, "user_id": None, "montant": montant, "valide": True, "tontine": nom, "test": True})
+    t["paiements_tour"][membre] = montant
+    t["attente"].pop(membre, None)
+    cot = t.setdefault("cotisations", {})
     cot[membre] = cot.get(membre, 0) + montant
     save()
-    await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}" + avertissement_montant(nom, montant))
+    suffixe = "\n🧪 Mode test : validé sans capture." if not preuve else ""
+    await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}" + avertissement_montant(nom, montant) + suffixe)
 
 @toujours_repondre
 async def liste_preuves(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -205,27 +223,47 @@ async def liste_preuves(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Tontine introuvable.")
         return
     valides = [p for p in preuves if p["valide"] and p["tontine"] == nom]
-    attente = [p for p in preuves if not p["valide"]]
-    texte = f"Preuves de {nom} :\n\n✅ Validées :\n"
-    texte += "\n".join(f"- {p['membre']}" for p in valides) if valides else "- aucune"
-    texte += "\n\n🧾 En attente de validation :\n"
-    texte += "\n".join(f"- {p['membre']}" for p in attente) if attente else "- aucune"
-    await update.message.reply_text(texte)
+    texte = f"Preuves validées de {nom} :\n"
+    if not valides:
+        texte += "- aucune"
+    for p in valides:
+        texte += f"- {p['membre']} : {p['montant']} FCFA" + (" (test)" if p.get("test") else "") + "\n"
+    await update.message.reply_text(texte.rstrip())
 
+@toujours_repondre
+async def mode_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    choix = context.args[0].lower() if context.args else ""
+    if choix == "on":
+        ETAT["mode_test"] = True
+        save()
+        await update.message.reply_text("🧪 Mode test activé : /valider accepte un paiement sans capture et /tirage avance même si des membres n'ont pas payé. /mode_test off pour revenir au mode réel.")
+    elif choix == "off":
+        ETAT["mode_test"] = False
+        save()
+        await update.message.reply_text("✅ Mode réel remis : capture obligatoire et tirage seulement quand tout le monde a payé.")
+    else:
+        etat = "activé 🧪" if ETAT["mode_test"] else "désactivé (mode réel)"
+        await update.message.reply_text(f"Mode test {etat}. Utilise /mode_test on ou /mode_test off")
+
+@toujours_repondre
 async def rejoindre(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Utilise : /rejoindre NomTontine")
+        await update.message.reply_text("Utilise : /rejoindre NomTontine [NomMembre]")
         return
     nom = context.args[0].lower()
     if nom not in tontines:
         await update.message.reply_text("Tontine introuvable.")
         return
-    user = update.effective_user.first_name or "membre"
-    if user not in tontines[nom]["membres"]:
-        tontines[nom]["membres"].append(user)
-        save()
-    await update.message.reply_text(f"✅ {user} a rejoint {nom} !")
+    membre = " ".join(context.args[1:]).strip() or update.effective_user.first_name or "membre"
+    t = cycle.normaliser(tontines[nom])
+    ajoute, position = cycle.ajouter_membre(t, membre)
+    if not ajoute:
+        await update.message.reply_text(f"{t['membres'][position - 1]} est déjà dans {nom} (position {position}).")
+        return
+    save()
+    await update.message.reply_text(f"✅ {membre} a rejoint {nom} ! (position {position})")
 
+@toujours_repondre
 async def liste(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         if not tontines:
@@ -236,47 +274,53 @@ async def liste(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     nom = context.args[0].lower()
     if nom not in tontines:
-        await update.message.reply_text("Tontine introuvable.")
+        await update.message.reply_text(f"Tontine introuvable. Tontines existantes : {noms_tontines()}.")
         return
-    membres = tontines[nom]["membres"]
-    if not membres:
+    t = cycle.normaliser(tontines[nom])
+    if not t["membres"]:
         await update.message.reply_text(f"Tontine {nom} : aucun membre pour le moment.")
         return
-    texte = f"Tontine {nom} :\n" + "\n".join([f"- {m}" for m in membres])
+    def noms(l):
+        return ", ".join(l) if l else "personne"
+    texte = (f"Tontine {nom} - Tour {t['tour']}" + (f" - cotisation {t['montant']} FCFA" if t.get("montant") else "") + "\n"
+             f"Ordre : " + " > ".join(f"{i}. {m}" for i, m in enumerate(t["membres"], 1)) + "\n\n"
+             f"✅ Ont payé : {noms(cycle.ont_paye(t))}\n"
+             f"⏳ Cotisation en attente de validation : {noms(cycle.en_attente(t))}\n"
+             f"❌ N'ont pas payé : {noms([m for m in cycle.impayes(t) if m not in t['attente']])}\n\n"
+             f"💰 Collecté : {cycle.collecte(t)} FCFA" + (f" sur {cycle.cagnotte(t)}" if t.get("montant") else "") + "\n"
+             f"🎁 Reçoit ce tour : {cycle.beneficiaire_du_tour(t)}")
     await update.message.reply_text(texte)
 
+@toujours_repondre
 async def cotiser(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if len(context.args) < 2:
-        await update.message.reply_text("Utilise : /cotiser NomTontine Montant")
+    if not context.args:
+        await update.message.reply_text("Utilise : /cotiser NomTontine [NomMembre]")
         return
     nom = context.args[0].lower()
     if nom not in tontines:
         await update.message.reply_text("Tontine introuvable.")
         return
-    user = update.effective_user.first_name or "membre"
-    if user not in tontines[nom]["membres"]:
-        await update.message.reply_text("Tu n'es pas membre de cette tontine. Fais d'abord /rejoindre")
+    t = cycle.normaliser(tontines[nom])
+    qui = " ".join(context.args[1:]).strip()
+    if not qui or qui.isdigit():  # un montant n'est plus utile : la cotisation est fixée par la tontine
+        qui = update.effective_user.first_name or "membre"
+    membre = cycle.trouver_membre(t, qui)
+    if not membre:
+        await update.message.reply_text(f"{qui} n'est pas membre de {nom}. Fais d'abord /rejoindre {nom} {qui}")
         return
-    preuve = derniere_preuve(user)
-    if not preuve:
-        await update.message.reply_text("Envoie ta capture Wave / Orange Money en photo pour valider ton paiement.")
+    if membre in t["paiements_tour"]:
+        await update.message.reply_text(f"{membre} a déjà payé pour le tour {t['tour']}.")
         return
-    try:
-        montant = int(context.args[1])
-    except:
-        await update.message.reply_text("Le montant doit être un nombre. Ex : /cotiser Aminata 5000")
-        return
-    if montant != preuve["montant"]:
-        await update.message.reply_text(f"❌ Montant différent de celui détecté sur la capture ({preuve['montant']} FCFA).")
-        return
-    if "cotisations" not in tontines[nom]:
-        tontines[nom]["cotisations"] = {}
-    total = tontines[nom]["cotisations"].get(user, 0) + montant
-    tontines[nom]["cotisations"][user] = total
-    preuve["valide"] = True
-    preuve["tontine"] = nom
+    uid = update.effective_user.id
+    t["attente"][membre] = {"user_id": uid, "nom_telegram": update.effective_user.first_name or ""}
     save()
-    await update.message.reply_text(f"✅ {user} a cotisé {montant} dans {nom}. Total : {total}" + avertissement_montant(nom, montant))
+    montant = f" de {t['montant']} FCFA" if t.get("montant") else ""
+    if derniere_preuve(membre, uid):
+        suite = f"Preuve déjà reçue. Tape /valider {nom} {membre} {t.get('montant', '')} pour valider."
+    else:
+        suite = "Envoie ta capture Wave / Orange Money en photo pour valider ton paiement."
+    await update.message.reply_text(f"⏳ Cotisation{montant} de {membre} enregistrée en attente pour le tour {t['tour']}.\n{suite}")
+
 async def solde(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Utilise : /solde NomTontine")
@@ -293,6 +337,7 @@ async def solde(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(texte)
 async def tour(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Test tour OK")
+@toujours_repondre
 async def tirage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Utilise : /tirage NomTontine")
@@ -301,24 +346,21 @@ async def tirage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if nom not in tontines:
         await update.message.reply_text("Tontine introuvable.")
         return
-    tontine = tontines[nom]
-    cotisations = tontine.get("cotisations", {})
-    cotisants = [m for m in tontine["membres"] if cotisations.get(m, 0) > 0]
-    if not cotisants:
-        await update.message.reply_text(f"Personne n'a encore cotisé dans {nom}.")
-        return
-    gagnants = tontine.setdefault("gagnants", [])
-    eligibles = [m for m in cotisants if m not in gagnants]
-    if not eligibles:
-        tontine["gagnants"] = []
+    t = cycle.normaliser(tontines[nom])
+    r = cycle.tirage(t, ETAT["mode_test"])
+    if r["statut"] == "vide":
+        await update.message.reply_text(f"Aucun membre dans {nom}. Utilise /rejoindre {nom} NomMembre")
+    elif r["statut"] == "nouveau_cycle":
         save()
         await update.message.reply_text("Tour terminé, on recommence un nouveau cycle")
-        return
-    gagnant = random.choice(eligibles)
-    gagnants.append(gagnant)
-    save()
-    total = sum(cotisations.get(m, 0) for m in cotisants)
-    await update.message.reply_text(f"🎉 Gagnant du tour {nom} : {gagnant} ! Il reçoit {total} FCFA")
+    elif r["statut"] == "impayes":
+        await update.message.reply_text(f"⚠️ Tirage impossible pour le tour {t['tour']} : n'ont pas payé : {', '.join(r['impayes'])}.")
+    else:
+        save()
+        texte = f"Tour {r['tour']} : C'est {r['beneficiaire']} qui reçoit {r['montant']} FCFA"
+        if r["impayes"]:
+            texte += f"\n⚠️ 🧪 Mode test : n'avaient pas payé : {', '.join(r['impayes'])}."
+        await update.message.reply_text(texte)
 if __name__ == "__main__":
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
@@ -331,6 +373,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("tirage", tirage))
     app.add_handler(CommandHandler("valider", valider))
     app.add_handler(CommandHandler("preuves", liste_preuves))
+    app.add_handler(CommandHandler("mode_test", mode_test))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guide))
     async def erreur(update, context):
