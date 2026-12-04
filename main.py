@@ -74,15 +74,80 @@ def lire_preuve(image_bytes):
     nom = nom_m.group(1) if nom_m else "Non trouvé"
     return montant, nom, numero
 
+preuves = []  # {"membre", "montant", "valide", "tontine"}
+
+def derniere_preuve(membre, seulement_en_attente=True):
+    for p in reversed(preuves):
+        if p["membre"].lower() == membre.lower() and not p["valide"]:
+            return p
+    return None
+
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ J'analyse ta capture...")
-    photo = await update.message.photo[-1].get_file()
-    data = await photo.download_as_bytearray()
-    montant, nom, numero = lire_preuve(bytes(data))
-    context.user_data['preuve'] = (montant, nom, numero)
-    await update.message.reply_text(
-        f"👀 *J'ai lu ta preuve !*\n\n💰 Montant : *{montant} FCFA*\n👤 Nom : *{nom}*\n📱 Numéro : *{numero}*\n\nC'est bien toi ? Tape *OUI* pour valider, *NON* pour corriger.",
-        parse_mode="Markdown")
+    user = update.effective_user.first_name or "membre"
+    montant = None
+    try:
+        photo = await update.message.photo[-1].get_file()
+        data = await photo.download_as_bytearray()
+        lu = lire_preuve(bytes(data))[0]
+        if lu.isdigit():
+            montant = int(lu)
+    except Exception as e:
+        print("Lecture de la preuve impossible:", e)
+    preuves.append({"membre": user, "montant": montant, "valide": False, "tontine": None})
+    await update.message.reply_text(f"🧾 Preuve reçue de {user}. Tape /valider [nom_tontine] [nom_membre] pour valider.")
+
+async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text("Utilise : /valider NomTontine NomMembre [Montant]")
+        return
+    nom = context.args[0].lower()
+    if nom not in tontines:
+        await update.message.reply_text("Tontine introuvable.")
+        return
+    membre = context.args[1]
+    membres = {m.lower(): m for m in tontines[nom]["membres"]}
+    if membre.lower() not in membres:
+        await update.message.reply_text(f"{membre} n'est pas membre de {nom}.")
+        return
+    membre = membres[membre.lower()]
+    preuve = derniere_preuve(membre)
+    if not preuve:
+        await update.message.reply_text(f"Aucune preuve en attente pour {membre}. Il doit d'abord envoyer sa capture en photo.")
+        return
+    montant = None
+    if len(context.args) >= 3:
+        try:
+            montant = int(context.args[2])
+        except ValueError:
+            await update.message.reply_text("Le montant doit être un nombre. Ex : /valider famille Aminata 5000")
+            return
+    else:
+        montant = preuve["montant"]
+    if not montant or montant <= 0:
+        await update.message.reply_text("Montant non lu sur la capture. Utilise : /valider NomTontine NomMembre Montant")
+        return
+    preuve["valide"] = True
+    preuve["tontine"] = nom
+    cot = tontines[nom].setdefault("cotisations", {})
+    cot[membre] = cot.get(membre, 0) + montant
+    await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}")
+
+async def liste_preuves(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Utilise : /preuves NomTontine")
+        return
+    nom = context.args[0].lower()
+    if nom not in tontines:
+        await update.message.reply_text("Tontine introuvable.")
+        return
+    valides = [p for p in preuves if p["valide"] and p["tontine"] == nom]
+    attente = [p for p in preuves if not p["valide"]]
+    texte = f"Preuves de {nom} :\n\n✅ Validées :\n"
+    texte += "\n".join(f"- {p['membre']}" for p in valides) if valides else "- aucune"
+    texte += "\n\n🧾 En attente de validation :\n"
+    texte += "\n".join(f"- {p['membre']}" for p in attente) if attente else "- aucune"
+    await update.message.reply_text(texte)
+
 async def rejoindre(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Utilise : /rejoindre NomTontine")
@@ -123,6 +188,10 @@ async def cotiser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user not in tontines[nom]["membres"]:
         await update.message.reply_text("Tu n'es pas membre de cette tontine. Fais d'abord /rejoindre")
         return
+    preuve = derniere_preuve(user)
+    if not preuve:
+        await update.message.reply_text("Envoie ta capture Wave / Orange Money en photo pour valider ton paiement.")
+        return
     try:
         montant = int(context.args[1])
     except:
@@ -132,6 +201,8 @@ async def cotiser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tontines[nom]["cotisations"] = {}
     total = tontines[nom]["cotisations"].get(user, 0) + montant
     tontines[nom]["cotisations"][user] = total
+    preuve["valide"] = True
+    preuve["tontine"] = nom
     await update.message.reply_text(f"✅ {user} a cotisé {montant} dans {nom}. Total : {total}")
 async def solde(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
@@ -183,6 +254,8 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("solde", solde))
     app.add_handler(CommandHandler("tour", tour))
     app.add_handler(CommandHandler("tirage", tirage))
+    app.add_handler(CommandHandler("valider", valider))
+    app.add_handler(CommandHandler("preuves", liste_preuves))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guide))
     app.run_polling()
