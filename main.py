@@ -1,12 +1,23 @@
-import os, re, io, threading, random, asyncio
+import os, re, io, threading, random, asyncio, hashlib
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 import pytesseract
-from montant import extraire_montant
+from montant import extraire_montant, extraire_dates
+import storage
 from PIL import Image
-tontines = {}
+CHEMIN = storage.chemin_fichier()
+ETAT = storage.charger(CHEMIN)
+tontines = ETAT["tontines"]
+print("Données :", CHEMIN, "-", len(tontines), "tontine(s) chargée(s)")
+
+def save():
+    storage.sauver(CHEMIN, ETAT)
+
+def noms_tontines():
+    return ", ".join(sorted(tontines)) if tontines else "aucune"
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 def keep_alive():
@@ -54,23 +65,37 @@ async def guide(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def creer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        nom, montant, nb = context.args
-        nom = nom.lower()
-        total = int(montant) * int(nb)
-        tontines[nom] = {"membres": []}
-        await update.message.reply_text(f"✅ Tontine *{nom}* créée !\nPar personne : {montant} FCFA\nTu reçois par tour : {total} FCFA", parse_mode="Markdown")
-    except:
+        if len(context.args) not in (2, 3):
+            raise ValueError
+        nom = context.args[0].lower()
+        montant = int(context.args[1])
+        nb = int(context.args[2]) if len(context.args) == 3 else None
+        if montant <= 0:
+            raise ValueError
+        if nom in tontines:
+            await update.message.reply_text(f"La tontine {nom} existe déjà.")
+            return
+        tontines[nom] = {"membres": [], "montant": montant}
+        texte = f"✅ Tontine *{nom}* créée !\nPar personne : {montant} FCFA"
+        if nb:
+            texte += f"\nTu reçois par tour : {montant * nb} FCFA"
+        save()
+        await update.message.reply_text(texte, parse_mode="Markdown")
+    except ValueError:
         await update.message.reply_text("Utilise : /creer Famille 5000 5")
 
-def lire_montant(image_bytes):
+def lire_texte(image_bytes):
     img = Image.open(io.BytesIO(image_bytes)).convert("L")
     if img.width < 1000:
         img = img.resize((img.width * 2, img.height * 2))
     text = pytesseract.image_to_string(img, lang="eng", timeout=5)
     print("TEXTE LU:", text)
-    return extraire_montant(text)
+    return text
 
-preuves = []  # {"membre", "montant", "valide", "tontine"}
+def aujourdhui():
+    return datetime.now(timezone.utc).date()  # Dakar = UTC
+
+preuves = ETAT["preuves"]  # {"membre", "montant", "valide", "tontine"}
 
 def derniere_preuve(membre, seulement_en_attente=True):
     for p in reversed(preuves):
@@ -92,22 +117,46 @@ def toujours_repondre(f):
                 pass
     return wrapper
 
+MSG_DEJA_UTILISEE = "❌ Cette preuve a déjà été utilisée."
+MSG_TROP_ANCIENNE = "❌ Capture trop ancienne."
+MSG_PAS_DE_DATE = "❌ Je ne vois pas la date sur cette capture. Renvoie une capture complète du paiement du jour."
+
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user.first_name or "membre"
-    montant = None
+    text = ""
     try:
         photo = await update.message.photo[-1].get_file()
-        data = await asyncio.wait_for(photo.download_as_bytearray(), timeout=10)
-        montant = await asyncio.wait_for(asyncio.to_thread(lire_montant, bytes(data)), timeout=8)
+        data = bytes(await asyncio.wait_for(photo.download_as_bytearray(), timeout=10))
+        empreintes = [hashlib.sha256(data).hexdigest(), "tg:" + (photo.file_unique_id or "")]
+        if any(h in ETAT["hashes"] for h in empreintes):
+            await update.message.reply_text(MSG_DEJA_UTILISEE)
+            return
+        text = await asyncio.wait_for(asyncio.to_thread(lire_texte, data), timeout=8)
     except Exception as e:
         print("Lecture de la preuve impossible:", repr(e))
+    montant = extraire_montant(text)
     if not montant:
         await update.message.reply_text(MSG_PAS_DE_MONTANT)
         return
+    dates = extraire_dates(text)
+    if not dates:
+        await update.message.reply_text(MSG_PAS_DE_DATE)
+        return
+    if aujourdhui() not in dates:
+        await update.message.reply_text(MSG_TROP_ANCIENNE)
+        return
+    ETAT["hashes"].extend(empreintes)
     preuves.append({"membre": user, "montant": montant, "valide": False, "tontine": None})
+    save()
     await update.message.reply_text(
         f"🧾 Preuve reçue de {user} : Montant détecté {montant} FCFA. "
         f"Tape /valider [nom_tontine] [nom_membre] {montant} pour confirmer.")
+
+def avertissement_montant(nom, montant):
+    attendu = tontines[nom].get("montant")
+    if attendu and montant != attendu:
+        return f"\n⚠️ Attention : la cotisation de {nom} est de {attendu} FCFA, ce montant est différent."
+    return ""
 
 @toujours_repondre
 async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -116,7 +165,7 @@ async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     nom = context.args[0].lower()
     if nom not in tontines:
-        await update.message.reply_text("Tontine introuvable.")
+        await update.message.reply_text(f"Tontine introuvable. Tontines existantes : {noms_tontines()}. Crée-la avec /creer [nom] [montant]")
         return
     membre = context.args[1]
     membres = {m.lower(): m for m in tontines[nom]["membres"]}
@@ -143,7 +192,8 @@ async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
     preuve["tontine"] = nom
     cot = tontines[nom].setdefault("cotisations", {})
     cot[membre] = cot.get(membre, 0) + montant
-    await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}")
+    save()
+    await update.message.reply_text(f"✅ Paiement de {membre} validé : {montant} FCFA pour {nom}" + avertissement_montant(nom, montant))
 
 @toujours_repondre
 async def liste_preuves(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -173,11 +223,16 @@ async def rejoindre(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user.first_name or "membre"
     if user not in tontines[nom]["membres"]:
         tontines[nom]["membres"].append(user)
+        save()
     await update.message.reply_text(f"✅ {user} a rejoint {nom} !")
 
 async def liste(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Utilise : /liste NomTontine")
+        if not tontines:
+            await update.message.reply_text("Aucune tontine pour le moment. Crée-la avec /creer [nom] [montant]")
+            return
+        lignes = [f"- {n} ({len(t['membres'])} membre(s))" for n, t in sorted(tontines.items())]
+        await update.message.reply_text("Tontines :\n" + "\n".join(lignes))
         return
     nom = context.args[0].lower()
     if nom not in tontines:
@@ -220,7 +275,8 @@ async def cotiser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tontines[nom]["cotisations"][user] = total
     preuve["valide"] = True
     preuve["tontine"] = nom
-    await update.message.reply_text(f"✅ {user} a cotisé {montant} dans {nom}. Total : {total}")
+    save()
+    await update.message.reply_text(f"✅ {user} a cotisé {montant} dans {nom}. Total : {total}" + avertissement_montant(nom, montant))
 async def solde(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Utilise : /solde NomTontine")
@@ -255,10 +311,12 @@ async def tirage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     eligibles = [m for m in cotisants if m not in gagnants]
     if not eligibles:
         tontine["gagnants"] = []
+        save()
         await update.message.reply_text("Tour terminé, on recommence un nouveau cycle")
         return
     gagnant = random.choice(eligibles)
     gagnants.append(gagnant)
+    save()
     total = sum(cotisations.get(m, 0) for m in cotisants)
     await update.message.reply_text(f"🎉 Gagnant du tour {nom} : {gagnant} ! Il reçoit {total} FCFA")
 if __name__ == "__main__":

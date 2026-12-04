@@ -35,3 +35,49 @@ def extraire_montant(text):
             continue
         montants += _montants_ligne(ligne)
     return max(montants) if montants else None
+
+
+# ---------- dates ----------
+import unicodedata
+from datetime import date
+
+_MOIS = {"jan": 1, "fev": 2, "feb": 2, "mar": 3, "avr": 4, "apr": 4, "mai": 5, "may": 5,
+         "aou": 8, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+
+
+def _num_mois(mot):
+    mot = unicodedata.normalize("NFKD", mot.lower())
+    mot = "".join(c for c in mot if not unicodedata.combining(c))
+    if mot[:3] == "jui":
+        return 6 if mot[3:4] == "n" else 7 if mot[3:4] == "l" else None
+    if mot[:3] == "jun":
+        return 6
+    if mot[:3] == "jul":
+        return 7
+    return _MOIS.get(mot[:3])
+
+
+def _date(j, m, a):
+    try:
+        return date(int(a), int(m), int(j))
+    except (ValueError, TypeError):
+        return None
+
+
+def extraire_dates(text):
+    """Toutes les dates complètes (avec année) lues dans le texte : '31 juillet 2026', '04/12/2026', '2026-12-04'."""
+    trouvees = []
+    for j, mot, a in re.findall(r"(\d{1,2})\s+([A-Za-zÀ-ÿ]{3,9})\.?,?\s+(\d{4})", text):
+        m = _num_mois(mot)
+        d = _date(j, m, a) if m else None
+        if d:
+            trouvees.append(d)
+    for j, m, a in re.findall(r"(?<!\d)(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})(?!\d)", text):
+        d = _date(j, m, a)
+        if d:
+            trouvees.append(d)
+    for a, m, j in re.findall(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", text):
+        d = _date(j, m, a)
+        if d:
+            trouvees.append(d)
+    return trouvees
