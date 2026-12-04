@@ -1,4 +1,4 @@
-import os, re, io, threading
+import os, re, io, threading, random
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update
 from telegram import Update
@@ -149,6 +149,30 @@ async def solde(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(texte)
 async def tour(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Test tour OK")
+async def tirage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Utilise : /tirage NomTontine")
+        return
+    nom = context.args[0].lower()
+    if nom not in tontines:
+        await update.message.reply_text("Tontine introuvable.")
+        return
+    tontine = tontines[nom]
+    cotisations = tontine.get("cotisations", {})
+    cotisants = [m for m in tontine["membres"] if cotisations.get(m, 0) > 0]
+    if not cotisants:
+        await update.message.reply_text(f"Personne n'a encore cotisé dans {nom}.")
+        return
+    gagnants = tontine.setdefault("gagnants", [])
+    eligibles = [m for m in cotisants if m not in gagnants]
+    if not eligibles:
+        tontine["gagnants"] = []
+        await update.message.reply_text("Tour terminé, on recommence un nouveau cycle")
+        return
+    gagnant = random.choice(eligibles)
+    gagnants.append(gagnant)
+    total = sum(cotisations.get(m, 0) for m in cotisants)
+    await update.message.reply_text(f"🎉 Gagnant du tour {nom} : {gagnant} ! Il reçoit {total} FCFA")
 if __name__ == "__main__":
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
@@ -158,6 +182,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("cotiser", cotiser))
     app.add_handler(CommandHandler("solde", solde))
     app.add_handler(CommandHandler("tour", tour))
+    app.add_handler(CommandHandler("tirage", tirage))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, guide))
     app.run_polling()
