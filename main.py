@@ -17,10 +17,20 @@ for _t in tontines.values():
     cycle.normaliser(_t)
 print("Données :", CHEMIN, "-", len(tontines), "tontine(s) chargée(s)")
 
+def _admin_id():
+    """ADMIN_ID normalisé en str : espaces, guillemets et caractères invisibles retirés ; seuls les chiffres sont gardés."""
+    brut = os.getenv("ADMIN_ID") or ""
+    return "".join(c for c in brut if c in "0123456789")
+
+print("ADMIN_ID lu : brut=%r -> normalisé=%r" % (os.getenv("ADMIN_ID"), _admin_id()))
+
 def est_admin(update):
     """Seul l'ID Telegram donné dans la variable ADMIN_ID est admin. Sans ADMIN_ID : personne (fermé par défaut)."""
-    admin = (os.getenv("ADMIN_ID") or "").strip()
-    return bool(admin) and admin.isdigit() and update.effective_user is not None and update.effective_user.id == int(admin)
+    admin = _admin_id()
+    user = update.effective_user
+    ok = bool(admin) and user is not None and str(user.id) == admin
+    print("est_admin: user=%r ADMIN_ID=%r -> %s" % (user.id if user else None, admin, ok))
+    return ok
 
 MSG_MODE_TEST_ACTIF = "⚠️ MODE TEST ACTIF - Preuve non vérifiée - Activé par Admin"
 
